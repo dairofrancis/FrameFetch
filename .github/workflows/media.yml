@@ -1,0 +1,44 @@
+name: Media checks
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/media.yml', 'framefetch.py', 'test_queue.py']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@v2
+      - name: Install media tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          python3 -m venv /tmp/ffenv
+          /tmp/ffenv/bin/pip install 'yt-dlp[default]'
+          echo /tmp/ffenv/bin >> "$GITHUB_PATH"
+      - name: Queue tests
+        run: python3 test_queue.py -v
+      - name: Download and verify 4K and 8K media
+        run: |
+          set -eu
+          deno --version
+          yt-dlp --version
+          mkdir samples
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory samples &
+          trap 'kill $!' EXIT
+          for size in 3840x2160 7680x4320; do
+            ffmpeg -loglevel error -f lavfi -i color=blue:s=$size:r=2 -f lavfi -i sine=frequency=440 -t 2 -threads 2 -c:v libx264 -preset ultrafast -c:a aac samples/$size.mp4
+            yt-dlp --ignore-config -N 6 -o saved-$size.mp4 http://127.0.0.1:8765/$size.mp4
+            cmp samples/$size.mp4 saved-$size.mp4
+            test "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 saved-$size.mp4)" = "$size"
+            echo "Verified $size byte-for-byte"
+          done
+          ffmpeg -loglevel error -i samples/3840x2160.mp4 -map 0 -c copy -f hls -hls_time 1 samples/live.m3u8
+          yt-dlp --ignore-config -N 6 -o stream.mp4 http://127.0.0.1:8765/live.m3u8
+          ffprobe -v error -show_entries stream=codec_type stream.mp4 | grep -q audio
+          ffprobe -v error -show_entries stream=codec_type stream.mp4 | grep -q video
