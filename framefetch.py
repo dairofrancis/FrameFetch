@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent
 DEST = Path.home() / "Downloads" / "FrameFetch"
 TOKEN = secrets.token_urlsafe(32)
 jobs = {}
-lock = threading.Lock()
+lock = threading.RLock()
 slots = threading.BoundedSemaphore(2)
 base = ["yt-dlp", "--ignore-config", "--no-playlist", "--no-cache-dir",
         "--no-colors", "--socket-timeout", "25", "--retries", "5"]
@@ -26,7 +26,7 @@ def inspect_video(url):
     return dict(title=data.get("title", "Video"), live=bool(data.get("is_live")),
                 heights=heights, duration=data.get("duration"))
 
-def run(job, url, choice, clip):
+def attempt(job, url, choice, clip):
     with slots:
         if job["stop"].is_set():
             job.update(state="Cancelled")
@@ -35,10 +35,12 @@ def run(job, url, choice, clip):
         fmt = "ba/b" if choice == "audio" else "bv"+height+"+ba/b"+height
         folder = DEST / job["id"]
         try:
-            folder.mkdir(parents=True)
-            args = base + ["--newline", "--progress", "--no-overwrites", "-N", "6",
+            folder.mkdir(parents=True, exist_ok=True)
+            args = base + ["--continue", "--fragment-retries", "10", "--newline", "--progress", "--no-overwrites", "-N", "6",
                            "--abort-on-unavailable-fragments", "--merge-output-format", "mkv",
                            "-f", fmt, "-P", str(folder), "-o", "%(id)s.%(ext)s"]
+            if job["live"]:
+                args += ["--wait-for-video", "15-45"]
             if choice == "audio":
                 args += ["-x", "--audio-format", "best"]
             if clip:
@@ -73,6 +75,73 @@ def interrupt(job):
         except ProcessLookupError:
             pass
 
+def snapshot(j):
+    return {k:j[k] for k in ("id","state","detail","title","live","when","vid","choice","clip")}
+
+def persist():
+    with lock:
+        DEST.mkdir(parents=True,exist_ok=True)
+        tmp = DEST / ".history.tmp"
+        tmp.write_text(json.dumps([snapshot(j) for j in jobs.values()]))
+        tmp.replace(DEST / ".history.json")
+
+def worker(j):
+    try:
+        if j["stop"].wait(max(0,j["when"]-time.time())):
+            j.update(state="Cancelled")
+            return
+        for retry in range(3):
+            if retry and j["stop"].wait(5*retry):
+                j.update(state="Cancelled")
+                break
+            j.update(state="Queued",detail="")
+            attempt(j,"https://www.youtube.com/watch?v="+j["vid"],j["choice"],j["clip"])
+            if not j["state"].startswith("Failed") or j["live"] or retry==2:
+                break
+            j.update(state="Retrying")
+    finally:
+        persist()
+
+def launch(j):
+    j.update(stop=threading.Event(),state="Scheduled" if j["when"]>time.time() else "Queued")
+    persist()
+    threading.Thread(target=worker,args=(j,),daemon=True).start()
+
+def restore():
+    path=DEST/".history.json"
+    if not path.exists():
+        return
+    with lock:
+        for j in json.loads(path.read_text()):
+            if not re.fullmatch("[a-f0-9]{16}",j["id"]) or not re.fullmatch("[A-Za-z0-9_-]{11}",j["vid"]):
+                continue
+            jobs[j["id"]]=j
+            j["stop"]=threading.Event()
+            if j["state"] in ("Downloading","Paused","Retrying","Queued","Scheduled"):
+                if j["state"]=="Scheduled" and j["when"]>time.time():
+                    continue
+                j.update(state="Interrupted",detail="Resume manually")
+        for j in jobs.values():
+            if j["state"]=="Scheduled":
+                launch(j)
+
+def control(j,action):
+    with lock:
+        if action=="stop":
+            if j["state"]=="Paused":
+                control(j,"resume")
+            interrupt(j)
+        elif action=="resume" and j["state"]=="Interrupted":
+            j.update(when=0)
+            launch(j)
+        elif action in ("pause","resume") and not j["live"]:
+            p=j.get("proc")
+            if p and p.poll() is None and j["state"]==("Downloading" if action=="pause" else "Paused"):
+                os.killpg(p.pid,signal.SIGSTOP if action=="pause" else signal.SIGCONT)
+                j.update(state="Paused" if action=="pause" else "Downloading")
+                persist()
+        return snapshot(j)
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, data, status=200, mime="application/json"):
         raw = data if isinstance(data, bytes) else json.dumps(data).encode()
@@ -98,11 +167,11 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < n < 2048:
                 raise ValueError("Invalid request")
             body = json.loads(self.rfile.read(n))
-            if self.path in ("/status","/stop"):
-                job = jobs[body["id"]]
-                if self.path == "/stop":
-                    interrupt(job)
-                return self.reply({k:job[k] for k in ("id","state","detail")})
+            if self.path=="/history":
+                with lock:
+                    return self.reply([snapshot(j) for j in jobs.values()])
+            if self.path in ("/status","/stop","/pause","/resume"):
+                return self.reply(control(jobs[body["id"]],self.path[1:]))
             vid = body["vid"]
             if not re.fullmatch(r"[\w-]{11}",vid,re.ASCII):
                 raise ValueError("Invalid YouTube ID")
@@ -117,8 +186,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Enter start and end seconds in order.")
             with lock:
                 key = secrets.token_hex(8)
-                jobs[key] = dict(id=key, stop=threading.Event(), state="Queued", detail="")
-                threading.Thread(target=run,args=(jobs[key],url,choice,clip),daemon=True).start()
+                when=int(body.get("when",0))
+                if not 0<=when<=time.time()+366*86400:
+                    raise ValueError("Schedule within the next year.")
+                jobs[key]=dict(id=key,vid=vid,title=str(body.get("title",vid))[:160],choice=choice,
+                               clip=clip,when=when,live=bool(body.get("live")),detail="")
+                launch(jobs[key])
             self.reply(dict(id=key))
         except Exception as e:
             self.reply(dict(error=str(e) if isinstance(e,ValueError) else "Request failed or timed out."),400)
@@ -131,9 +204,10 @@ if __name__ == "__main__":
         host = "127.0.0.1:" + str(server.server_port)
         origin = "http://" + host
         print(origin, flush=True)
+        restore()
         webbrowser.open(origin)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             for job in list(jobs.values()):
-                interrupt(job)
+                control(job,"stop")

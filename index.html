@@ -13,7 +13,7 @@ header,form,article,nav{display:flex;align-items:center;gap:14px}header{justify-
 <article hidden id="result"><video controls crossorigin="anonymous" preload="metadata" playsinline></video><section><h3></h3><p id="info"></p><button class="blue" id="save">↓ Download file</button></section></article>
 <article hidden id="youtube"><section><h3 id="title"></h3><p><label>Quality <select id="quality"></select></label></p>
 <p id="range">Optional clip in seconds<br><input id="from" type="number" min="0" placeholder="Start" aria-label="Start seconds" style="width:110px"> <input id="to" type="number" min="1" placeholder="End" aria-label="End seconds" style="width:110px"></p>
-<button class="blue" id="start">Download</button><p>Saved in Downloads / FrameFetch on this device. Keep the companion running.</p></section></article>
+<p><label>Start later (local time) <input type="datetime-local" id="when"></label></p><button class="blue" id="start">Download</button><p>Saved in Downloads / FrameFetch on this device. Keep the companion running.</p></section></article>
 <details><summary>Desktop mode and supported links</summary><p>Direct HTTPS video and audio files need a host that allows browser access. Use desktop Chrome to save files. For permitted YouTube downloads, install Python 3.10+, FFmpeg, Deno and yt-dlp with its default dependencies. Run python3 framefetch.py from the project directory. A new local tab opens. <a href="https://github.com/dairofrancis/FrameFetch" target="_blank" rel="noopener noreferrer">Project files</a></p></details>
 <h2>Downloads</h2><div id="jobs"><small id="empty">No transfers in this tab yet.</small></div>
 <p><small>Only save media you have permission to download. Keep this tab open during transfers.</small></p></main>
@@ -45,7 +45,10 @@ async function youtube(u){
  const marker=probe=new AbortController();
  note.textContent='Checking available formats…';
  try{
- const data=await api('inspect',{vid});
+ const data=await api('inspect',{vid}).catch(err=>{
+ if(!confirm('No formats returned. Schedule this as a future broadcast using the best available quality?'))throw err;
+ return {title:'Broadcast '+vid,live:true,heights:[],future:true};
+ });
  if(marker!==probe)return;
  note.textContent=data.live?'Live · Recording begins at the current broadcast position.':'Video · Separate tracks merge into MKV without re-encoding.';
  panel.hidden=false;
@@ -63,24 +66,34 @@ async function youtube(u){
  const clip=data.live||(!a&&!b)?'':(a||'0')+'-'+b;
  start.disabled=true;
  try{
- const job=await api('start',{vid,choice:quality.value,clip});
+ const when=Math.floor(new Date(q('#when').value).getTime()/1000)||0;
+ if((when||data.future)&&when<=Date.now()/1000)throw Error('Choose a future start time.');
+ const job=await api('start',{vid,choice:quality.value,clip,when,title:data.title,live:data.live});
  watch(job.id,data.title);
  }catch(e){note.textContent=e.message}finally{start.disabled=false}
  };
  }catch(e){if(marker===probe)note.textContent=e.message}
 }
+if(session)api('history',{}).then(list=>list.forEach(j=>watch(j.id,j.title))).catch(()=>note.textContent='Could not restore history.');
 function watch(id,title){
  const row=document.createElement('article');
  row.innerHTML='<section><h3></h3><small role="status"></small></section><button>Stop</button>';
  row.querySelector('h3').textContent=title;
  const stop=row.querySelector('button'),status=row.querySelector('small');
  q('#empty').hidden=true;q('#jobs').prepend(row);
+ const pause=document.createElement('button');
+ pause.hidden=true;row.append(pause);
+ pause.onclick=async()=>{try{await api(pause.textContent==='Pause'?'pause':'resume',{id})}catch{status.textContent='Could not change transfer state.'}};
  stop.onclick=async()=>{try{await api('stop',{id});stop.disabled=true}catch{status.textContent='Could not stop. Check companion.'}};
  async function tick(){
  try{
  const data=await api('status',{id});
  status.textContent=data.state+' · '+data.detail;
- if(!['Downloading','Queued'].includes(data.state)){stop.remove();return}
+ if(data.state==='Scheduled')status.textContent+=' '+new Date(data.when*1000).toLocaleString();
+ pause.hidden=!(data.state==='Interrupted'||(!data.live&&['Downloading','Paused'].includes(data.state)));
+ pause.textContent=data.state==='Downloading'?'Pause':'Resume';
+ stop.hidden=data.state==='Interrupted';
+ if(!['Downloading','Queued','Paused','Scheduled','Retrying','Interrupted'].includes(data.state)){stop.remove();pause.remove();return}
  }catch{status.textContent='Connection lost. Checking again…'}
  setTimeout(tick,1500);
  }
@@ -121,14 +134,19 @@ async function transfer(url,name){
  row.querySelector('h3').textContent=file.name;
  q('#empty').hidden=true;q('#jobs').prepend(row);
  const stop=row.querySelector('button'),bar=row.querySelector('progress'),status=row.querySelector('small');
- stop.onclick=()=>controller.abort();
+ const pause=document.createElement('button');row.append(pause);pause.textContent='Pause';
+ let release;
+ pause.onclick=()=>{if(pause.textContent==='Resume'){if(release)release();release=null;pause.textContent='Pause'}else{pause.textContent='Resume'}};
+ stop.onclick=()=>{controller.abort();if(release)release()};
  let bytes=0,last=0;
  try{
  const signal=controller.signal,r=await fetch(url,{signal,credentials:'omit'});
  if(!media(r)||!r.body)throw Error();
  const total=Number(r.headers.get('content-length')),start=performance.now();
  if(total)bar.max=total;
- await r.body.pipeThrough(new TransformStream({transform(chunk,out){
+ await r.body.pipeThrough(new TransformStream({async transform(chunk,out){
+ if(pause.textContent==='Resume')await new Promise(resolve=>release=resolve);
+ if(controller.signal.aborted)throw Error();
  bytes+=chunk.byteLength;out.enqueue(chunk);
  const now=performance.now();
  if(now-last<250)return;
@@ -137,6 +155,6 @@ async function transfer(url,name){
  }})).pipeTo(await file.createWritable(),{signal});
  bar.value=bar.max;status.textContent='Saved · '+size(bytes);
  }catch(e){status.textContent=controller.signal.aborted?'Cancelled':'Transfer failed. Check access and free space, then retry.';controller.abort();bar.hidden=true}
- stop.remove();
+ stop.remove();pause.remove();
 }
 </script></html>
