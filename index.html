@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>FrameFetch · Direct downloads</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#090f1b;color:#f6f9ff;--panel:#151e2e;--line:#33435b;--sub:#acbbcf;font:16px/1.5 system-ui}body.light{background:#f5f8ff;color:#101b32;--panel:white;--line:#cad5e6;--sub:#42516b}
+header,form,article,nav{display:flex;align-items:center;gap:14px}header{justify-content:space-between;border-bottom:1px solid var(--line);padding:16px 5%}strong{font-size:24px;letter-spacing:-1px}b,a{color:#459bff}a{text-decoration:none}button,input,article{background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:12px;padding:15px;font:inherit}button{cursor:pointer;font-weight:650}button:hover{filter:brightness(1.18)}button:disabled{opacity:.55}header button{padding:6px 14px}.blue{background:#1269ee;color:white;border:0;padding:16px 28px}main{width:min(940px,92%);margin:8vh auto}h1{text-align:center;font-size:clamp(34px,6vw,62px);letter-spacing:-.05em;margin:0}p,small{color:var(--sub)}main>p{text-align:center;margin:6px 0 32px}input,section{flex:1;min-width:0}article{margin:18px 0;padding:22px;gap:24px;overflow-wrap:anywhere}video{width:48%;border-radius:9px;background:#050811}h2{margin:36px 0 8px;font-size:21px}h3{margin:0}progress{width:100%;accent-color:#1787ff}#note{margin:16px 0;color:var(--sub)}[hidden]{display:none}
+@media(max-width:650px){article,form{flex-direction:column;align-items:stretch}video,input{width:100%}strong{font-size:19px}nav{font-size:13px;gap:8px}}
+</style>
+<header><strong><b>⇩</b> FrameFetch</strong><nav><a href="#jobs">Downloads</a><button id="theme" aria-label="Toggle theme">☼</button></nav></header>
+<main><h1>Download a video</h1><p>Paste a direct video or audio link to save the original file.</p>
+<form><input type="url" required aria-label="Media URL" placeholder="https://example.com/video.mp4" autocomplete="off"><button class="blue">Analyze</button></form>
+<div id="note" role="status"></div>
+<article hidden id="result"><video controls crossorigin="anonymous" preload="metadata" playsinline></video><section><h3></h3><p id="info"></p><button class="blue" id="save">↓ Download file</button></section></article>
+<h2>Downloads</h2><div id="jobs"><small id="empty">No transfers in this tab yet.</small></div>
+<p><small>Only save media you have permission to download. Keep this tab open during transfers.</small></p></main>
+<script>
+const q=s=>document.querySelector(s), input=q('input'), note=q('#note'), video=q('video'), result=q('#result');
+q('#theme').onclick=()=>document.body.classList.toggle('light');
+let probe;
+input.oninput=()=>{
+ probe?.abort(); result.hidden=true; note.textContent='';
+ video.removeAttribute('src'); video.load();
+};
+const size=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
+function media(r){
+ return r.ok && /^(audio|video)\//i.test(r.headers.get('content-type')) && !/mpegurl/i.test(r.headers.get('content-type'));
+}
+q('form').onsubmit=async e=>{
+ e.preventDefault();input.oninput();
+ const u=new URL(input.value);
+ if(u.protocol!=='https:'||u.username||u.password){note.textContent='Use an HTTPS link without embedded credentials.';return}
+ if(/(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(u.hostname)||/\.(m3u8|mpd)$/i.test(u.pathname)){
+ note.textContent='YouTube pages and streaming playlists aren’t supported yet. Use a direct media URL.';return}
+ const c=probe=new AbortController();
+ note.textContent='Checking media…';
+ try{
+ const r=await fetch(u,{credentials:'omit',signal:c.signal});
+ if(c!==probe)return;
+ c.abort();
+ if(!media(r))throw Error();
+ const name=u.pathname.split('/').pop()||'media';
+ const total=Number(r.headers.get('content-length'));
+ q('h3').textContent=name;
+ const info=r.headers.get('content-type').split(';')[0]+' · Source quality'+(total?' · '+size(total):'');
+ q('#info').textContent=info;
+ video.onloadedmetadata=()=>{if(video.videoHeight)q('#info').textContent=info+' · '+video.videoHeight+'p'};
+ video.src=u.href;
+ result.hidden=false;
+ note.textContent=window.showSaveFilePicker?'':'To save, open Chrome on desktop or use the player’s download menu if available.';
+ q('#save').hidden=!window.showSaveFilePicker;
+ q('#save').onclick=()=>transfer(u,name);
+ }catch(err){if(c===probe)note.textContent='Could not read this file. Check the link and whether the host allows cross-origin media access.'}
+};
+async function transfer(url,name){
+ let file;
+ try{file=await window.showSaveFilePicker({suggestedName:name.replace(/[^a-z0-9_. -]/gi,'_').slice(-150)})}
+ catch(e){if(e.name!=='AbortError')note.textContent='Unable to open the save dialog.';return}
+ const row=document.createElement('article'), controller=new AbortController();
+ row.innerHTML='<section><h3></h3><progress></progress><small role="status">Connecting…</small></section><button>Cancel</button>';
+ row.querySelector('h3').textContent=file.name;
+ q('#empty').hidden=true;q('#jobs').prepend(row);
+ const stop=row.querySelector('button'),bar=row.querySelector('progress'),status=row.querySelector('small');
+ stop.onclick=()=>controller.abort();
+ let bytes=0,last=0;
+ try{
+ const signal=controller.signal,r=await fetch(url,{signal,credentials:'omit'});
+ if(!media(r)||!r.body)throw Error();
+ const total=Number(r.headers.get('content-length')),start=performance.now();
+ if(total)bar.max=total;
+ await r.body.pipeThrough(new TransformStream({transform(chunk,out){
+ bytes+=chunk.byteLength;out.enqueue(chunk);
+ const now=performance.now();
+ if(now-last<250)return;
+ last=now;if(total)bar.value=bytes;
+ status.textContent=size(bytes)+(total?' / '+size(total):'')+' · '+size(bytes*1000/Math.max(1,now-start))+'/s';
+ }})).pipeTo(await file.createWritable(),{signal});
+ bar.value=bar.max;status.textContent='Saved · '+size(bytes);
+ }catch(e){status.textContent=controller.signal.aborted?'Cancelled':'Transfer failed. Check access and free space, then retry.';controller.abort();bar.hidden=true}
+ stop.remove();
+}
+</script></html>
