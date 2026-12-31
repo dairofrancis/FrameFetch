@@ -3,14 +3,18 @@
 <title>FrameFetch · Direct downloads</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#090f1b;color:#f6f9ff;--panel:#151e2e;--line:#33435b;--sub:#acbbcf;font:16px/1.5 system-ui}body.light{background:#f5f8ff;color:#101b32;--panel:white;--line:#cad5e6;--sub:#42516b}
-header,form,article,nav{display:flex;align-items:center;gap:14px}header{justify-content:space-between;border-bottom:1px solid var(--line);padding:16px 5%}strong{font-size:24px;letter-spacing:-1px}b,a{color:#459bff}a{text-decoration:none}button,input,article{background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:12px;padding:15px;font:inherit}button{cursor:pointer;font-weight:650}button:hover{filter:brightness(1.18)}button:disabled{opacity:.55}header button{padding:6px 14px}.blue{background:#1269ee;color:white;border:0;padding:16px 28px}main{width:min(940px,92%);margin:8vh auto}h1{text-align:center;font-size:clamp(34px,6vw,62px);letter-spacing:-.05em;margin:0}p,small{color:var(--sub)}main>p{text-align:center;margin:6px 0 32px}input,section{flex:1;min-width:0}article{margin:18px 0;padding:22px;gap:24px;overflow-wrap:anywhere}video{width:48%;border-radius:9px;background:#050811}h2{margin:36px 0 8px;font-size:21px}h3{margin:0}progress{width:100%;accent-color:#1787ff}#note{margin:16px 0;color:var(--sub)}[hidden]{display:none}
+header,form,article,nav{display:flex;align-items:center;gap:14px}header{justify-content:space-between;border-bottom:1px solid var(--line);padding:16px 5%}strong{font-size:24px;letter-spacing:-1px}b,a{color:#459bff}a{text-decoration:none}button,input,select,article{background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:12px;padding:15px;font:inherit}button{cursor:pointer;font-weight:650}button:hover{filter:brightness(1.18)}button:disabled{opacity:.55}header button{padding:6px 14px}.blue{background:#1269ee;color:white;border:0;padding:16px 28px}main{width:min(940px,92%);margin:8vh auto}h1{text-align:center;font-size:clamp(34px,6vw,62px);letter-spacing:-.05em;margin:0}p,small{color:var(--sub)}main>p{text-align:center;margin:6px 0 32px}input,section{flex:1;min-width:0}article{margin:18px 0;padding:22px;gap:24px;overflow-wrap:anywhere}video{width:48%;border-radius:9px;background:#050811}h2{margin:36px 0 8px;font-size:21px}h3{margin:0}progress{width:100%;accent-color:#1787ff}#note{margin:16px 0;color:var(--sub)}[hidden]{display:none}
 @media(max-width:650px){article,form{flex-direction:column;align-items:stretch}video,input{width:100%}strong{font-size:19px}nav{font-size:13px;gap:8px}}
 </style>
 <header><strong><b>⇩</b> FrameFetch</strong><nav><a href="#jobs">Downloads</a><button id="theme" aria-label="Toggle theme">☼</button></nav></header>
-<main><h1>Download a video</h1><p>Paste a direct video or audio link to save the original file.</p>
+<main><h1>Download a video</h1><p>Paste a media link. Use desktop mode for YouTube and live broadcasts.</p>
 <form><input type="url" required aria-label="Media URL" placeholder="https://example.com/video.mp4" autocomplete="off"><button class="blue">Analyze</button></form>
 <div id="note" role="status"></div>
 <article hidden id="result"><video controls crossorigin="anonymous" preload="metadata" playsinline></video><section><h3></h3><p id="info"></p><button class="blue" id="save">↓ Download file</button></section></article>
+<article hidden id="youtube"><section><h3 id="title"></h3><p><label>Quality <select id="quality"></select></label></p>
+<p id="range">Optional clip in seconds<br><input id="from" type="number" min="0" placeholder="Start" aria-label="Start seconds" style="width:110px"> <input id="to" type="number" min="1" placeholder="End" aria-label="End seconds" style="width:110px"></p>
+<button class="blue" id="start">Download</button><p>Saved in Downloads / FrameFetch on this device. Keep the companion running.</p></section></article>
+<details><summary>Desktop mode and supported links</summary><p>Direct HTTPS video and audio files need a host that allows browser access. Use desktop Chrome to save files. For permitted YouTube downloads, install Python 3.10+, FFmpeg, Deno and yt-dlp with its default dependencies. Run python3 framefetch.py from the project directory. A new local tab opens. <a href="https://github.com/dairofrancis/FrameFetch" target="_blank" rel="noopener noreferrer">Project files</a></p></details>
 <h2>Downloads</h2><div id="jobs"><small id="empty">No transfers in this tab yet.</small></div>
 <p><small>Only save media you have permission to download. Keep this tab open during transfers.</small></p></main>
 <script>
@@ -18,19 +22,76 @@ const q=s=>document.querySelector(s), input=q('input'), note=q('#note'), video=q
 q('#theme').onclick=()=>document.body.classList.toggle('light');
 let probe;
 input.oninput=()=>{
- probe?.abort(); result.hidden=true; note.textContent='';
+ panel.hidden=true;probe?.abort(); result.hidden=true; note.textContent='';
  video.removeAttribute('src'); video.load();
 };
 const size=n=>n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
 function media(r){
  return r.ok && /^(audio|video)\//i.test(r.headers.get('content-type')) && !/mpegurl/i.test(r.headers.get('content-type'));
 }
+const session="";
+const panel=q('#youtube');
+async function api(action,body){
+ const r=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Session':session},body:JSON.stringify(body)});
+ const data=await r.json();
+ if(!r.ok)throw Error(data.error||'Companion unavailable');
+ return data;
+}
+async function youtube(u){
+ const parts=u.pathname.split('/');
+ const vid=u.hostname==='youtu.be'?parts[1]:parts[1]==='watch'?u.searchParams.get('v'):['shorts','live','embed'].includes(parts[1])?parts[2]:'';
+ if(!/^[A-Za-z0-9_-]{11}$/.test(vid||'')){note.textContent='Paste an individual YouTube video or live broadcast URL.';return}
+ if(!session){note.textContent='YouTube needs the desktop companion. Open FrameFetch through framefetch.py on your own computer.';q('details').open=true;return}
+ const marker=probe=new AbortController();
+ note.textContent='Checking available formats…';
+ try{
+ const data=await api('inspect',{vid});
+ if(marker!==probe)return;
+ note.textContent=data.live?'Live · Recording begins at the current broadcast position.':'Video · Separate tracks merge into MKV without re-encoding.';
+ panel.hidden=false;
+ q('#title').textContent=data.title;
+ const quality=q('#quality');
+ quality.replaceChildren(new Option('Highest available','best'));
+ for(const h of data.heights)quality.add(new Option(({4320:'8K · ',2160:'4K · '}[h]||'')+h+'p',String(h)));
+ if(!data.live)quality.add(new Option('Audio only','audio'));
+ q('#range').hidden=data.live;
+ q('#from').value=q('#to').value='';
+ const start=q('#start');
+ start.textContent=data.live?'Record live':'↓ Download';
+ start.onclick=async()=>{
+ const a=q('#from').value,b=q('#to').value;
+ const clip=data.live||(!a&&!b)?'':(a||'0')+'-'+b;
+ start.disabled=true;
+ try{
+ const job=await api('start',{vid,choice:quality.value,clip});
+ watch(job.id,data.title);
+ }catch(e){note.textContent=e.message}finally{start.disabled=false}
+ };
+ }catch(e){if(marker===probe)note.textContent=e.message}
+}
+function watch(id,title){
+ const row=document.createElement('article');
+ row.innerHTML='<section><h3></h3><small role="status"></small></section><button>Stop</button>';
+ row.querySelector('h3').textContent=title;
+ const stop=row.querySelector('button'),status=row.querySelector('small');
+ q('#empty').hidden=true;q('#jobs').prepend(row);
+ stop.onclick=async()=>{try{await api('stop',{id});stop.disabled=true}catch{status.textContent='Could not stop. Check companion.'}};
+ async function tick(){
+ try{
+ const data=await api('status',{id});
+ status.textContent=data.state+' · '+data.detail;
+ if(!['Downloading','Queued'].includes(data.state)){stop.remove();return}
+ }catch{status.textContent='Connection lost. Checking again…'}
+ setTimeout(tick,1500);
+ }
+ tick();
+}
 q('form').onsubmit=async e=>{
  e.preventDefault();input.oninput();
  const u=new URL(input.value);
  if(u.protocol!=='https:'||u.username||u.password){note.textContent='Use an HTTPS link without embedded credentials.';return}
- if(/(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(u.hostname)||/\.(m3u8|mpd)$/i.test(u.pathname)){
- note.textContent='YouTube pages and streaming playlists aren’t supported yet. Use a direct media URL.';return}
+ if(/(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(u.hostname))return youtube(u);
+ if(/\.(m3u8|mpd)$/i.test(u.pathname)){note.textContent='Raw streaming playlists are unsupported. Use a direct file or a YouTube broadcast in desktop mode.';return}
  const c=probe=new AbortController();
  note.textContent='Checking media…';
  try{
